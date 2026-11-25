@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local OpenNeuro spectral DCM execution wrapper.
+# Scientific DCM functions are used unchanged.
+#
+# Usage:
+#   bash code/participant_job_openneuro sub-0001
+
+SUBID="${1:?Usage: participant_job_openneuro SUBID}"
+
+if [[ ! "$SUBID" =~ ^sub-[A-Za-z0-9]+$ ]]; then
+    echo "ERROR: Invalid participant identifier" >&2
+    exit 1
+fi
+
+: "${MATLAB_CMD:?MATLAB_CMD is not set}"
+: "${SPM12_PATH:?SPM12_PATH is not set}"
+
+MODULE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ROOT="$(dirname "$MODULE")"
+BOLDS="$ROOT/bolds"
+
+INPUT_REL="results/bold_signals/${SUBID}_emdn_bold_signals_mni.mat"
+INPUT="$BOLDS/$INPUT_REL"
+
+MODEL="dcm_output/dcm_models/spDCM_${SUBID}_emdn_model.mat"
+JSON="dcm_output/dcm_models/spDCM_${SUBID}_emdn_model.json"
+MATRIX="dcm_output/dcm_matrices/spDCM_${SUBID}_emdn_Amatrix.csv"
+MANIFEST="dcm_output/dcm_models/spDCM_${SUBID}_emdn_input_provenance.txt"
+
+echo "========================================"
+echo "OpenNeuro spectral DCM"
+echo "Participant: $SUBID"
+echo "========================================"
+
+test -x "$MATLAB_CMD"
+test -d "$SPM12_PATH"
+test -d "$BOLDS/.git" || test -f "$BOLDS/.git"
+
+# Retrieve the precise Module 1 input.
+(
+    cd "$BOLDS"
+    datalad get "$INPUT_REL"
+)
+
+test -f "$INPUT" || {
+    echo "ERROR: BOLD input unavailable: $INPUT" >&2
+    exit 1
+}
+
+# Capture the exact source version and annex identifier.
+BOLDS_COMMIT="$(git -C "$BOLDS" rev-parse HEAD)"
+BOLDS_KEY="$(git -C "$BOLDS" annex lookupkey "$INPUT_REL")"
+
+DCM_COMMIT="$(git -C "$MODULE" rev-parse HEAD)"
+
+# Validate the acquisition parameter file.
+python3 - "$MODULE/code/pipeline/dcm_models_fit_parameters.txt" <<'PY'
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    values = [float(x) for x in f.read().split()]
+
+assert len(values) == 2
+assert abs(values[0] - 0.75) < 1e-10
+assert abs(values[1] - 0.02762) < 1e-10
+print("Verified TR = 0.75 s; TE = 0.02762 s")
+PY
+
+# Execute the original Module 2 MATLAB launcher.
+cd "$MODULE"
+
+bash code/run_matlab_functions.sh \
+    "../bolds/$INPUT_REL" \
+    "$SUBID" \
+    "$MODULE"
+
+# Verify that the expected outputs exist.
+for FILE in "$MODEL" "$JSON" "$MATRIX"; do
+    test -f "$FILE" || {
+        echo "ERROR: Missing output: $FILE" >&2
+        exit 1
+    }
+done
+
+# Validate DCM structure using MATLAB.
+"$MATLAB_CMD" -batch \
+  "S=load('$MODEL'); \
+   D=S.curr_DCM; \
+   assert(D.n==6 && D.v==480); \
+   assert(isequal(size(D.Ep.A),[6,6])); \
+   assert(all(isfinite(D.Ep.A(:)))); \
+   assert(isfinite(D.F)); \
+   assert(abs(D.Y.dt-0.75)<1e-10); \
+   assert(abs(D.TE-0.02762)<1e-10); \
+   fprintf('Validated DCM F: %.10f\n',D.F);"
+
+# Validate JSON and 6x6 connectivity CSV.
+python3 - "$JSON" "$MATRIX" <<'PY'
+import csv
+import json
+import math
+import sys
+
+json_file, matrix_file = sys.argv[1:3]
+
+with open(json_file, encoding="utf-8") as f:
+    json.load(f)
+
+with open(matrix_file, newline="", encoding="utf-8") as f:
+    rows = list(csv.reader(f))
+
+if len(rows) != 6:
+    raise SystemExit("ERROR: A-matrix must have 6 rows")
+
+for row in rows:
+    if len(row) != 6:
+        raise SystemExit("ERROR: A-matrix must have 6 columns")
+    if not all(math.isfinite(float(x)) for x in row):
+        raise SystemExit("ERROR: Non-finite connectivity value")
+
+print("DCM JSON and 6x6 A-matrix verified.")
+PY
+
+# Record the external Module 1 dependency.
+cat > "$MANIFEST" <<EOF
+Subject=$SUBID
+Network=emdn
+SourceModule=bolds
+SourceModuleCommit=$BOLDS_COMMIT
+SourceBOLDFile=$INPUT_REL
+SourceBOLDAnnexKey=$BOLDS_KEY
+DCMModuleCommitAtExecution=$DCM_COMMIT
+TR_seconds=0.75
+TE_seconds=0.02762
+NumberOfVolumes=480
+NumberOfROIs=6
+EstimationFunction=spm_dcm_fmri_csd
+EOF
+
+echo "========================================"
+echo "SUCCESS: Spectral DCM completed for $SUBID"
+echo "========================================"
