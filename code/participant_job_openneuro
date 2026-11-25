@@ -51,7 +51,19 @@ test -f "$INPUT" || {
 
 # Capture the exact source version and annex identifier.
 BOLDS_COMMIT="$(git -C "$BOLDS" rev-parse HEAD)"
-BOLDS_KEY="$(git -C "$BOLDS" annex lookupkey "$INPUT_REL")"
+
+# Record the exact input identifier.
+# The MAT file may be stored either in Git or in Git-annex.
+BOLDS_GIT_BLOB="$(git -C "$BOLDS" rev-parse "HEAD:$INPUT_REL")"
+
+BOLDS_KEY=""
+
+if git -C "$BOLDS" annex lookupkey "$INPUT_REL" \
+    > /dev/null 2>&1; then
+    BOLDS_KEY="$(
+        git -C "$BOLDS" annex lookupkey "$INPUT_REL"
+    )"
+fi
 
 DCM_COMMIT="$(git -C "$MODULE" rev-parse HEAD)"
 
@@ -130,6 +142,7 @@ Network=emdn
 SourceModule=bolds
 SourceModuleCommit=$BOLDS_COMMIT
 SourceBOLDFile=$INPUT_REL
+SourceBOLDGitBlob=$BOLDS_GIT_BLOB
 SourceBOLDAnnexKey=$BOLDS_KEY
 DCMModuleCommitAtExecution=$DCM_COMMIT
 TR_seconds=0.75
